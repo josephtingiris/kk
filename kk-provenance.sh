@@ -105,7 +105,7 @@ kk_provenance_signing_configure() (
 # init the provenance repo on main, with signing configured. No remote is added: the caller decides what remote a vault talks to.
 kk_provenance_repo_init() (
     set -euo pipefail
-    local dir="$1"
+    local dir="${1}"
     mkdir -p "${dir}"
     cd "${dir}"
     if [ ! -d .git ]; then
@@ -120,7 +120,7 @@ kk_provenance_repo_init() (
 # init the private vault layout: the .provenance/ dir, kept out of the outer commit by an ignore rule, and no non-origin remote on the vault.
 kk_provenance_vault_init() (
     set -euo pipefail
-    local dir="$1" public_dir="${KK_PROVENANCE_PUBLIC_DIR:-.provenance}"
+    local dir="${1}" public_dir="${KK_PROVENANCE_PUBLIC_DIR:-.provenance}"
     cd "${dir}"
 
     mkdir -p "${public_dir}"
@@ -205,7 +205,7 @@ kk_provenance_ask_yn() {
 
 kk_provenance_bitcoin_watch() {
     watch -n 30 "bitcoin-cli getblockchaininfo | jq '{blocks,headers,percent:(.verificationprogress*100),initialblockdownload}'"
-    exit $?
+    exit ${?}
 }
 
 kk_provenance_dependency_report() {
@@ -351,10 +351,10 @@ kk_provenance_main() {
 
     echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) kk.sh ls"
     if ! kk_ls_out="$("${KK_PROVENANCE_KK_SH}" ls --json 2>&1)"; then
-        echo "$kk_ls_out"
+        echo "${kk_ls_out}"
         aborting "kk.sh ls failed for ${KK_DIR}"
     fi
-    if [ "$(printf '%s' "$kk_ls_out" | tr -d '[:space:]')" = '[]' ]; then
+    if [ "$(printf '%s' "${kk_ls_out}" | tr -d '[:space:]')" = '[]' ]; then
         echo "# ${KK_DIR} - no assets yet (first seal)"
     fi
 
@@ -391,7 +391,7 @@ kk_provenance_main() {
         echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) git --no-pager log"
         echo
         git --no-pager log
-        git_log_rc=$?
+        git_log_rc=${?}
         echo
 
         return ${git_log_rc}
@@ -506,7 +506,7 @@ kk_provenance_main() {
         # evalute .ots file to ensure the .kk file is timestamped
         if [ -f "${kk_file}.ots" ]; then
             local verify_as_of verify_block verify_raw verify_rc=0
-            verify_raw="$(ots --no-cache verify "${kk_file}.ots" -f "${kk_file}" 2>&1)" || verify_rc=$?
+            verify_raw="$(ots --no-cache verify "${kk_file}.ots" -f "${kk_file}" 2>&1)" || verify_rc=${?}
             verify_raw="$(printf '%s\n' "${verify_raw}" | grep -E '^Success(.*)as of ' || true)"
 
             verify_as_of="$(echo "${verify_raw}" | awk -F'as of ' '{print $NF}')"
@@ -681,7 +681,7 @@ kk_provenance_arguments_parse() {
     export KK_DIR_RESYNC=0
 
     local i=1
-    while [[ ${i} -le $# ]]; do
+    while [[ ${i} -le ${#} ]]; do
         case "${!i}" in
             -a | --assets)
                 i=$((i + 1))
@@ -690,7 +690,7 @@ kk_provenance_arguments_parse() {
                 ;;
             -bi | --bitcoin-watch-blockchaininfo)
                 kk_provenance_bitcoin_watch
-                exit $?
+                exit ${?}
                 ;;
             -h | --help)
                 usage
@@ -766,7 +766,7 @@ usage() {
     cat << EOF
 kk-provenance - knock knock, who's there? provenance. provenance, who?
 
-usage: $0 <directory> [flags]
+usage: ${0} <directory> [flags]
 
 flags:
 
@@ -808,4 +808,4 @@ kk_provenance_init "${@}"
 
 kk_provenance_main
 
-exit $?
+exit ${?}
