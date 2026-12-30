@@ -19,7 +19,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="cc380f592fb6eae20fac847331d5fb87cb04bd8d4fb77fc86ebacd72fa776d746ec6df6378f1c929e6103c80aa1227d1e2c4064d21f81608287451122566ac60"
+readonly _KK_CHECKSUM_HASH="7d71e966d9d5ac5c057468ed34a7c015f210e66412c1f6af0f7d15a30629be99b50a1aaeef3c7627a413d60ee667d24827b4f2a8db88194cb66e4c6e1539de0d"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -32,7 +32,7 @@ if [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
     exit 1
 fi
 
-_KK_DEPENDENCIES=(awk base64 cut date head mkdir openssl readlink rm sed stty tar tail tr true uname wc)
+_KK_DEPENDENCIES=(awk base64 basename cat chmod cmp cp cut date dd gzip head id mkdir mktemp mv openssl printf readlink realpath rm rmdir sed sleep sort stat stty tail tar touch tr true uname wc)
 
 for _KK_DEPENDENCY in "${_KK_DEPENDENCIES[@]}"; do
     if ! command -v "${_KK_DEPENDENCY}" &> /dev/null; then
@@ -114,7 +114,7 @@ for ((_kk_i = 0; _kk_i < ${#_kk_args[@]}; _kk_i++)); do
 done
 unset -v _kk_args _kk_i
 
-# a ./.kk file beats an exported KK_DIR — see the precedence note above
+# a ./.kk file beats an exported KK_DIR - see the precedence note above
 if [[ "${KK_DIR_SOURCE}" != "--kk-dir" && -n "${KK_DIR_FILE}" && -f "${KK_DIR_FILE}" && -r "${KK_DIR_FILE}" ]]; then
     if [[ -s "${KK_DIR_FILE}" ]]; then
         while IFS= read -r kkline; do
@@ -154,7 +154,7 @@ readonly KK_MAC_DIGEST="sha512"
 readonly KK_MAGIC="49084249083"        # 2147483647 ;)
 readonly KK_METADATA_MAX_BYTES=1048576 # 1 MiB cap on encrypted metadata block
 readonly KK_ORPHAN_GRACE_SECONDS=2
-readonly KK_PBKDF2_ITERATIONS=200000
+readonly KK_PBKDF2_ITERATIONS=1000000
 readonly KK_PENDING_PREFIX=".pending.runid-"
 readonly KK_RUN_DIR_NAME="runs"
 readonly KK_RUN_ID_RANDOM_BYTES=4
@@ -1264,8 +1264,9 @@ asset_decrypt_payload() { # ${1} = decoded public header text, ${2} = decoded lo
     asset_get_metadata_ciphertext "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     asset_get_payload "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/enc.bin"
     asset_payload_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc" "${KK_DIR_STAGE}/enc.bin"
+    # decrypt with the iteration count THE ASSET RECORDS, not the current default.
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "${KK_PBKDF2_ITERATIONS}" -pass stdin \
+        -iter "$(asset_metadata_get "${hdr}" iter)" -pass stdin \
         -in "${KK_DIR_STAGE}/enc.bin" -out "${payload_out}" 2> /dev/null ||
         aborting "decryption failed (wrong passphrase or corrupted asset)"
     asset_metadata_check_payload_hash "${meta}" "${payload_out}" "${asset_name}"
@@ -1335,8 +1336,8 @@ asset_encrypt() { # ${1} = relpath
     metadata_bytes=$(stat -c %s -- "${KK_DIR_STAGE}/meta.enc")
     metadata_auth_salt=$(openssl_rand_hex_calc)
     payload_auth_salt=$(openssl_rand_hex_calc)
-    metadata_key_hex=$(asset_hmac_key_calc "${metadata_auth_salt}")
-    payload_key_hex=$(asset_hmac_key_calc "${payload_auth_salt}")
+    metadata_key_hex=$(asset_hmac_key_calc "${metadata_auth_salt}" "${KK_PBKDF2_ITERATIONS}")
+    payload_key_hex=$(asset_hmac_key_calc "${payload_auth_salt}" "${KK_PBKDF2_ITERATIONS}")
     public_canonical=$(assembly_metadata_build_public_canonical "$(assembly_metadata_build_public "${metadata_auth_salt}" "${metadata_bytes}" "" "${payload_auth_salt}" "")")
     asset_hmac_input_build "${public_canonical}" "${KK_DIR_STAGE}/auth-input.bin" "${KK_DIR_STAGE}/meta.enc"
     metadata_hmac=$(asset_hmac_calc "${metadata_key_hex}" "${KK_DIR_STAGE}/auth-input.bin")
@@ -1495,10 +1496,10 @@ asset_hmac_input_build() { # ${1} = canonical header text, ${2} = output file, $
 }
 
 # derive an asset authentication key from the passphrase and salt
-asset_hmac_key_calc() { # ${1} = auth salt hex -> lowercase hex key
+asset_hmac_key_calc() { # ${1} = auth salt hex, ${2} = iteration count -> lowercase hex key
     local out keyhex
     out=$(printf '%s\n' "${KK_PP}" | openssl enc -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "${KK_PBKDF2_ITERATIONS}" -S "${1}" -P -pass stdin 2> /dev/null) ||
+        -iter "${2}" -S "${1}" -P -pass stdin 2> /dev/null) ||
         aborting "failed to derive asset authentication key"
     keyhex=$(printf '%s\n' "${out}" | sed -n 's/^key=//p' | head -n 1 | tr '[:upper:]' '[:lower:]')
     [[ -n "${keyhex}" ]] || aborting "failed to parse asset authentication key"
@@ -1517,7 +1518,7 @@ asset_metadata_check_auth() { # ${1} = decoded public header text, ${2} = metada
     auth_salt=$(asset_metadata_get "${hdr}" metadata_auth_salt)
     expected=$(asset_metadata_get "${hdr}" metadata_hmac)
     [[ -n "${auth_salt}" && -n "${expected}" ]] || aborting "asset authentication metadata incomplete - refusing to decrypt"
-    keyhex=$(asset_hmac_key_calc "${auth_salt}")
+    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get "${hdr}" iter)")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
     auth_input="${KK_DIR_STAGE}/auth-input.bin"
     asset_hmac_input_build "${auth_meta}" "${auth_input}" "${ciphertext}"
@@ -1565,8 +1566,9 @@ asset_metadata_decrypt_into() { # ${1} = decoded public header text, ${2} = asse
     asset_prompt_passphrase
     asset_get_metadata_ciphertext "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     asset_metadata_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc"
+    # the asset's own iteration count - see the note in asset_decrypt_payload
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "${KK_PBKDF2_ITERATIONS}" -pass stdin \
+        -iter "$(asset_metadata_get "${hdr}" iter)" -pass stdin \
         -in "${KK_DIR_STAGE}/meta.enc" -out "${KK_DIR_STAGE}/meta.txt" 2> /dev/null ||
         aborting "failed to decrypt asset metadata"
     mapfile -t meta_lines < "${KK_DIR_STAGE}/meta.txt"
@@ -1591,7 +1593,7 @@ asset_metadata_decrypt_try_into() { # ${1} = decoded public header text, ${2} = 
     auth_salt=$(asset_metadata_get "${hdr}" metadata_auth_salt)
     expected=$(asset_metadata_get "${hdr}" metadata_hmac)
     [[ -n "${auth_salt}" && -n "${expected}" ]] || return 1
-    keyhex=$(asset_hmac_key_calc "${auth_salt}")
+    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get "${hdr}" iter)")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
     auth_input="${KK_DIR_STAGE}/auth-input.bin"
     asset_hmac_input_build "${auth_meta}" "${auth_input}" "${KK_DIR_STAGE}/meta.enc"
@@ -1601,7 +1603,7 @@ asset_metadata_decrypt_try_into() { # ${1} = decoded public header text, ${2} = 
         return 1
     fi
     if ! printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "${KK_PBKDF2_ITERATIONS}" -pass stdin \
+        -iter "$(asset_metadata_get "${hdr}" iter)" -pass stdin \
         -in "${KK_DIR_STAGE}/meta.enc" -out "${KK_DIR_STAGE}/meta.txt" 2> /dev/null; then
         return 1
     fi
@@ -1631,7 +1633,7 @@ asset_payload_check_auth() { # ${1} = decoded public header text, ${2} = metadat
     auth_salt=$(asset_metadata_get "${hdr}" payload_auth_salt)
     expected=$(asset_metadata_get "${hdr}" payload_hmac)
     [[ -n "${auth_salt}" && -n "${expected}" ]] || aborting "asset payload authentication metadata incomplete - refusing to decrypt"
-    keyhex=$(asset_hmac_key_calc "${auth_salt}")
+    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get "${hdr}" iter)")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
     auth_input="${KK_DIR_STAGE}/auth-input.bin"
     asset_hmac_input_build "${auth_meta}" "${auth_input}" "${metadata_ciphertext}" "${payload_ciphertext}"
