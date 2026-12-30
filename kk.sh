@@ -19,7 +19,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="ca44af839c0967f88ba04806d4663101e8cd4f72cf25d053dde873157f8731655de9d71314d872c7017eb9d320d07604123f9d5b43150d35cd8ca766d9a60ac8"
+readonly _KK_CHECKSUM_HASH="2e766083910a2d37a16a843299e2d2eed669462dcc80323e86e798260c6992786b7d280ec678cbd82bf41bee1cfd066cbc50a30188fc58f54aa4128e44521f5d"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -87,23 +87,52 @@ readonly KK_AUTH_SCHEME="etm-hmac-sha512-kk-0.1"
 readonly KK_CIPHER="aes-256-cbc" # inner cipher (AEAD/GCM unsupported by openssl enc)
 readonly KK_COLLISION_RETRIES=16
 
-# a ./.kk file overrides all, including an exported KK_DIR
-KK_DIR_TYPE=".kk"
-if [ -f "${KK_DIR_TYPE}" ] && [ -r "${KK_DIR_TYPE}" ]; then
-    if [ -s "${KK_DIR_TYPE}" ]; then
+# precedence, most explicit first:
+#
+#   1. --kk-dir <directory>           kk.sh --kk-dir /tmp/mykk ...    (per invocation)
+#   2. a ./.kk file in the CWD        the tree's own vault
+#   3. an EXPORTED KK_DIR             KK_DIR=/tmp/mykk kk.sh ...
+#   4. the default                    KK_DIR_NAME falls back to ".kk"
+
+KK_DIR_FILE="${KK_DIR_FILE-.kk}"
+KK_DIR_SOURCE="default"
+
+_kk_args=("$@")
+for ((_kk_i = 0; _kk_i < ${#_kk_args[@]}; _kk_i++)); do
+    if [[ "${_kk_args[_kk_i]}" == "--kk-dir" ]]; then
+        if ((_kk_i + 1 >= ${#_kk_args[@]})); then
+            echo "kk: error: --kk-dir requires a directory argument" >&2
+            exit 1
+        fi
+        KK_DIR="${_kk_args[_kk_i + 1]}"
+        KK_DIR="${KK_DIR/#\~/$HOME}"
+        [[ "$KK_DIR" == /* ]] || KK_DIR="$PWD/$KK_DIR"
+        export KK_DIR
+        KK_DIR_SOURCE="--kk-dir"
+        break
+    fi
+done
+unset -v _kk_args _kk_i
+
+# a ./.kk file beats an exported KK_DIR — see the precedence note above
+if [[ "$KK_DIR_SOURCE" != "--kk-dir" && -n "$KK_DIR_FILE" && -f "$KK_DIR_FILE" && -r "$KK_DIR_FILE" ]]; then
+    if [[ -s "$KK_DIR_FILE" ]]; then
         while IFS= read -r kkline; do
             [[ "$kkline" =~ ^# ]] && continue
             [[ -z "$kkline" ]] && continue
             export KK_DIR="$kkline"
             break
-        done < "${KK_DIR_TYPE}"
+        done < "$KK_DIR_FILE"
         unset -v kkline
 
         export KK_DIR="${KK_DIR/#\~/$HOME}"
+        KK_DIR_SOURCE="$KK_DIR_FILE"
     else
-        echo "kk: error: ${KK_DIR_TYPE} is a zero byte file" >&2
+        echo "kk: error: $KK_DIR_FILE is a zero byte file" >&2
         exit 1
     fi
+elif [[ -n "${KK_DIR:-}" ]]; then
+    KK_DIR_SOURCE="environment"
 fi
 
 KK_DIR_NAME_NORM="${KK_DIR:-.kk}"
@@ -186,9 +215,10 @@ KK_YES_MODE=false
 
 # restore terminal state and remove any per-run temporary artifacts
 exit_cleanup() {
-    if [ -n "$KK_STTY" ]; then
-        stty echo &> /dev/null || true
-        stty "$KK_STTY" &> /dev/null || true
+    # restore the terminal only when this process is ALLOWED to write to it.
+    if [ -n "${KK_STTY}" ]; then
+        ( trap '' TTOU; stty echo &> /dev/null || true ) 2> /dev/null
+        ( trap '' TTOU; stty "${KK_STTY}" &> /dev/null || true ) 2> /dev/null
     fi
 
     if [[ -n "${KK_PENDING_ASSET_FILE:-}" && -e "${KK_PENDING_ASSET_FILE:-}" ]]; then
@@ -377,13 +407,13 @@ tar_gzip() { # $1 = relpath, $2 = output .tar.gz, $3 = kind (file|dir); run from
         if [[ "$rel" == /* ]]; then
             # absolute stored path (current directory): archive its contents
             # as relative "./..." members so restore can promote them
-            tar -c -h -I 'gzip -n' --exclude="./$KK_DIR_NAME" -C "$rel" . > "$out"
+            tar -c -h -I 'gzip -n' --sort=name --exclude="./$KK_DIR_NAME" -C "$rel" . > "$out"
         else
             # never archive the vault itself when it sits inside the path
-            tar -c -I 'gzip -n' --exclude="$rel/$KK_DIR_NAME" -- "$rel" > "$out"
+            tar -c -I 'gzip -n' --sort=name --exclude="$rel/$KK_DIR_NAME" -- "$rel" > "$out"
         fi
     else
-        tar -c -h -I 'gzip -n' -- "$rel" > "$out"
+        tar -c -h -I 'gzip -n' --sort=name -- "$rel" > "$out"
     fi
 }
 
@@ -434,33 +464,56 @@ assembly_dir_remove() { # $1 = dir -> 0 removed, 1 still exists
     return 0
 }
 
-# require a safe XDG_RUNTIME_DIR parent directory for runtime namespace state
-assembly_dir_runtime_ensure() { # -> secure XDG_RUNTIME_DIR parent directory for assembly namespaces
-    local fstype mode
+# resolve a KK_DIR given explicitly on the command line.
+kk_dir_resolve_explicit() { # $1 = directory -> absolute path on stdout
+    local dir="$1"
+    dir="${dir/#\~/$HOME}"
+    [[ "$dir" == /* ]] || dir="$PWD/$dir"
+    dir="${dir//\/.\//\/}"
+    dir="${dir//\/\//\/}"
+    printf '%s\n' "$dir"
+}
 
-    if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-        aborting "XDG_RUNTIME_DIR is not set; aborting. Fix the runtime environment so XDG_RUNTIME_DIR points to a user-owned tmpfs directory with mode 700."
-    fi
+# a private runtime directory for assembly namespaces.
+kk_runtime_dir_resolve() { # -> a validated private runtime directory on stdout
+    local candidate fstype mode
 
-    if [[ ! -d "$XDG_RUNTIME_DIR" ]]; then
-        aborting "XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR' is not a directory; aborting. Fix the runtime environment so XDG_RUNTIME_DIR points to a user-owned tmpfs directory with mode 700."
-    fi
+    for candidate in "${KK_RUNTIME_DIR:-}" "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-/tmp}/kk-runtime-$(id -u)"; do
+        [[ -n "$candidate" ]] || continue
 
-    if [[ ! -O "$XDG_RUNTIME_DIR" ]]; then
-        aborting "XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR' is not owned by the current user; aborting. Fix the login/session runtime directory before running kk."
-    fi
+        if [[ ! -d "$candidate" ]]; then
+            mkdir -p -- "$candidate" 2> /dev/null || continue
+            chmod 700 -- "$candidate" 2> /dev/null || continue
+        fi
 
-    mode=$(stat -c %a -- "$XDG_RUNTIME_DIR" 2> /dev/null || true)
-    if [[ "$mode" != "700" ]]; then
-        aborting "XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR' must have mode 700; aborting. Fix it with: chmod 700 '$XDG_RUNTIME_DIR'"
-    fi
+        [[ -O "$candidate" ]] || { print_warning "runtime dir '$candidate' is not owned by this user; skipping"; continue; }
 
-    fstype=$(stat -f -c %T -- "$XDG_RUNTIME_DIR" 2> /dev/null || true)
-    if [[ "$fstype" != "tmpfs" ]]; then
-        aborting "XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR' is mounted on '$fstype', not tmpfs; aborting. Fix the system runtime directory (for example via pam_systemd) before running kk."
-    fi
+        mode=$(stat -c %a -- "$candidate" 2> /dev/null || true)
+        if [[ "$mode" != "700" ]]; then
+            print_warning "runtime dir '$candidate' is mode $mode, not 700; skipping"
+            continue
+        fi
 
-    printf '%s/.kk\n' "$XDG_RUNTIME_DIR"
+        fstype=$(stat -f -c %T -- "$candidate" 2> /dev/null || true)
+        if [[ "$fstype" != "tmpfs" ]]; then
+            print_warning "runtime dir '$candidate' is on '$fstype', not tmpfs; using it anyway (mode 700, owned by you)"
+        fi
+
+        printf '%s\n' "$candidate"
+        return 0
+    done
+
+    return 1
+}
+
+# require a safe runtime parent directory for assembly namespace state
+assembly_dir_runtime_ensure() { # -> secure runtime parent directory for assembly namespaces
+    local runtime
+
+    runtime=$(kk_runtime_dir_resolve) || \
+        aborting "no usable runtime directory: set KK_RUNTIME_DIR or XDG_RUNTIME_DIR to a directory you own with mode 700 (checked: \$KK_RUNTIME_DIR, \$XDG_RUNTIME_DIR, \${TMPDIR:-/tmp}/kk-runtime-\$(id -u))"
+
+    printf '%s/.kk\n' "$runtime"
 }
 
 # remove orphan assembly residue from the runtime parent and current KK_DIR
@@ -1975,9 +2028,10 @@ assets_inventory_search() { # $1 = case-insensitive search pattern
 # print the runtime path of a session cache directory for a token
 assets_inventory_session_dir() { # $1 = session token -> secure session cache dir
     local token="$1"
+    local runtime
     [[ "$token" =~ ^[0-9a-f]{32}$ ]] || return 1
-    assembly_dir_runtime_ensure > /dev/null
-    printf '%s/%s/%s\n' "$XDG_RUNTIME_DIR" "$KK_SESSION_PARENT_DIR_NAME" "$token"
+    runtime=$(kk_runtime_dir_resolve) || return 1
+    printf '%s/%s/%s\n' "$runtime" "$KK_SESSION_PARENT_DIR_NAME" "$token"
 }
 
 # load an inventory session cache for the current KK_DIR when KK_SESSION is set
@@ -2046,8 +2100,9 @@ assets_inventory_session_remove() {
 # save the current unlocked inventory as a short-lived session cache
 assets_inventory_session_save() {
     local dir expires now token
-    assembly_dir_runtime_ensure > /dev/null
-    assembly_dir_ensure "$XDG_RUNTIME_DIR/$KK_SESSION_PARENT_DIR_NAME"
+    local runtime
+    runtime=$(kk_runtime_dir_resolve) || aborting "no usable runtime directory for the session cache"
+    assembly_dir_ensure "$runtime/$KK_SESSION_PARENT_DIR_NAME"
     token=$(openssl rand -hex 16 | tr '[:upper:]' '[:lower:]') || aborting "failed to create session token"
     dir=$(assets_inventory_session_dir "$token") || aborting "failed to create session path"
     assembly_dir_ensure "$dir"
@@ -2532,8 +2587,18 @@ kk_arguments_parse() {
                 exit 0
                 ;;
             --dir)
-                printf '%s\n' "$KK_DIR_NAME"
+                # --dir                 print the resolved KK_DIR and where it came from
+                # --dir <directory>     print <directory>, resolved (no side effects)
+                if ((i < n - 1)) && [[ "${a[i + 1]}" != -* ]]; then
+                    printf '%s\n' "$(kk_dir_resolve_explicit "${a[i + 1]}")"
+                else
+                    printf '%s\n' "$KK_DIR_NAME"
+                fi
                 exit 0
+                ;;
+            --kk-dir)
+                # already applied in the pre-scan above, before KK_DIR_NAME was frozen
+                i=$((i + 2))
                 ;;
             --*) aborting "unknown flag: $f (see --help)" ;;
             *)
@@ -2762,7 +2827,8 @@ flags:
   --gc-assembly         remove orphaned runtime directories, locks, and pending files
   --selftest            run an encrypt/decrypt round-trip self-test
   --version             show version number
-  --dir                 show evaluated KK_DIR_NAME
+  --dir [directory]     show the evaluated KK_DIR_NAME; with a directory, show it resolved
+  --kk-dir <directory>  use <directory> as KK_DIR for this invocation (beats ./.kk and $KK_DIR)
 
 socket mode: kk <host:port> - stubbed, wip
 EOF

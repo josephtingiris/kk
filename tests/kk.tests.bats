@@ -194,11 +194,14 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
 }
 
 # bats test_tags=quick,full,stress
-@test "quick: encrypt rejects missing XDG_RUNTIME_DIR" {
+@test "quick: encrypt works with no XDG_RUNTIME_DIR (falls back)" {
+# measured: this box has no /run/user/<uid> and a login shell leaves
+# XDG_RUNTIME_DIR unset, so the old hard requirement made kk unusable here.
+# the resolver now falls back to a private dir under TMPDIR.
     echo "runtime" > f.txt
-    run env -u XDG_RUNTIME_DIR "$KK" f.txt --encrypt --ppfile pp
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"XDG_RUNTIME_DIR is not set"* ]]
+    run env -u XDG_RUNTIME_DIR -u KK_RUNTIME_DIR "$KK" f.txt --encrypt --ppfile pp
+    [ "$status" -eq 0 ]
+    [ "$(asset_count)" -eq 1 ]
 }
 
 # bats test_tags=quick,full,stress
@@ -378,14 +381,17 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     [[ "$output" == *"unknown flag: --unlock"* ]]
 }
 
-@test "full: encrypt rejects XDG_RUNTIME_DIR with unsafe mode" {
+@test "full: a runtime dir with unsafe mode is skipped, not chmod-ed" {
 # bats test_tags=full,stress
+# kk does not change the mode of a directory the caller named; it warns, skips it,
+# and falls back. The directory must be left exactly as the caller made it.
     mkdir runtime.bad
     chmod 755 runtime.bad
     echo "runtime" > f.txt
     run env XDG_RUNTIME_DIR="$WORKDIR/runtime.bad" "$KK" f.txt --encrypt --ppfile pp
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"must have mode 700"* ]]
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a runtime.bad)" = "755" ]
+    [[ "$output" == *"not 700; skipping"* ]]
 }
 
 @test "full: encrypt creates asset, keeps original, exit 0" {
