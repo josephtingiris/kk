@@ -67,12 +67,15 @@ asset_header_get() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
 asset_payload_rewrite() { # $1 = asset, $2 = replacement payload.tar.gz
     local asset="$1" replacement_payload="$2"
     local auth_header_file auth_input_file hdr hlen meta_plaintext_file metadata_auth_salt
-    local metadata_bytes metadata_file metadata_hmac metadata_key payload_file payload_hmac payload_key payload_salt
+    local metadata_bytes metadata_file metadata_hmac metadata_key payload_file payload_hmac payload_key payload_salt asset_iter
     local payload_sha512 passphrase
 
     hdr=$(asset_header_decode "$asset")
     hlen=$(head -n 1 -- "$asset" | wc -c)
     metadata_bytes=$(asset_header_get "$hdr" metadata_bytes)
+    # the asset records its own PBKDF2 count; read it rather than assuming the
+    # current default, or this helper stops working the moment the default changes
+    asset_iter=$(asset_header_get "$hdr" iter)
     metadata_file="$WORKDIR/meta.enc"
     meta_plaintext_file="$WORKDIR/meta.txt"
     payload_file="$WORKDIR/payload.enc"
@@ -81,15 +84,15 @@ asset_payload_rewrite() { # $1 = asset, $2 = replacement payload.tar.gz
     passphrase=$(head -n 1 pp 2>/dev/null || true)
 
     tail -c +$((hlen + 1)) "$asset" | head -c "$metadata_bytes" > "$metadata_file"
-    printf '%s\n' "$passphrase" | openssl enc -d -aes-256-cbc -pbkdf2 -md sha512 -iter 200000 -pass stdin \
+    printf '%s\n' "$passphrase" | openssl enc -d -aes-256-cbc -pbkdf2 -md sha512 -iter "$asset_iter" -pass stdin \
         -in "$metadata_file" -out "$meta_plaintext_file" 2>/dev/null
     payload_sha512=$(openssl dgst -sha512 -r "$replacement_payload" | cut -d' ' -f1)
     sed -i "s/^payload_sha512=.*/payload_sha512=$payload_sha512/" "$meta_plaintext_file"
-    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter 200000 -salt -pass stdin \
+    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter "$asset_iter" -salt -pass stdin \
         -in "$meta_plaintext_file" -out "$metadata_file" 2>/dev/null
     metadata_bytes=$(stat -c %s -- "$metadata_file")
 
-    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter 200000 -salt -pass stdin \
+    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter "$asset_iter" -salt -pass stdin \
         -in "$replacement_payload" -out "$payload_file" 2>/dev/null
 
     printf '%s\n' \
@@ -105,11 +108,11 @@ asset_payload_rewrite() { # $1 = asset, $2 = replacement payload.tar.gz
 
     metadata_auth_salt=$(asset_header_get "$hdr" metadata_auth_salt)
     payload_salt=$(asset_header_get "$hdr" payload_auth_salt)
-    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter 200000 -S "$metadata_auth_salt" -P -pass stdin > "$WORKDIR/keymeta.out" 2>/dev/null
+    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter "$asset_iter" -S "$metadata_auth_salt" -P -pass stdin > "$WORKDIR/keymeta.out" 2>/dev/null
     metadata_key=$(sed -n 's/^key=//p' "$WORKDIR/keymeta.out" | head -n 1 | tr '[:upper:]' '[:lower:]')
     { cat "$auth_header_file"; printf '\n'; cat "$metadata_file"; } > "$auth_input_file"
     metadata_hmac=$(openssl mac -digest sha512 -macopt "hexkey:$metadata_key" -in "$auth_input_file" HMAC 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '\n\r')
-    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter 200000 -S "$payload_salt" -P -pass stdin > "$WORKDIR/key.out" 2>/dev/null
+    printf '%s\n' "$passphrase" | openssl enc -aes-256-cbc -pbkdf2 -md sha512 -iter "$asset_iter" -S "$payload_salt" -P -pass stdin > "$WORKDIR/key.out" 2>/dev/null
     payload_key=$(sed -n 's/^key=//p' "$WORKDIR/key.out" | head -n 1 | tr '[:upper:]' '[:lower:]')
     { cat "$auth_header_file"; printf '\n'; cat "$metadata_file"; cat "$payload_file"; } > "$auth_input_file"
     payload_hmac=$(openssl mac -digest sha512 -macopt "hexkey:$payload_key" -in "$auth_input_file" HMAC 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '\n\r')
@@ -570,6 +573,26 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     [ "$status" -eq 0 ]
     [ "$(cat link.txt)" = "real" ]
     [ ! -L link.txt ]
+}
+
+@test "full: a directory containing an internal symlink round-trips" {
+# bats test_tags=full,stress
+# Regression: a tree holding `kk -> kk.sh` used to archive WITH tar -h, which
+# stored ./kk as a regular member and then recorded ./kk.sh as a HARDLINK member
+# ("hrw-r--r-- ./kk.sh link to ./kk"). Restore refuses type h, so the asset was
+# created successfully and could never be opened. Directory archives no longer
+# follow symlinks, so the link survives as a link.
+    mkdir -p tree
+    echo "target content" > tree/target.txt
+    ln -s target.txt tree/link.txt
+    enc tree
+    [ "$status" -eq 0 ]
+    rm -rf tree
+    dec tree --yes
+    [ "$status" -eq 0 ]
+    [ -L tree/link.txt ]
+    [ "$(readlink tree/link.txt)" = "target.txt" ]
+    [ "$(cat tree/target.txt)" = "target content" ]
 }
 
 @test "full: path with .. components collapses lexically and round-trips" {

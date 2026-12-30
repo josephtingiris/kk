@@ -19,7 +19,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="7d71e966d9d5ac5c057468ed34a7c015f210e66412c1f6af0f7d15a30629be99b50a1aaeef3c7627a413d60ee667d24827b4f2a8db88194cb66e4c6e1539de0d"
+readonly _KK_CHECKSUM_HASH="bf0f8da189e9a237418fab06fb85bc2199d633393ec1da07572fa5f1a3150a0358928fab2d3e661cd931cc24eaf0ce151c43a065f935bbf55dbc5efb1365f8f5"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -403,11 +403,34 @@ print_warning() { printf 'kk: warning: %s\n' "${*}" >&2; }
 # archive a path as a deterministic gzip-compressed tarball
 tar_gzip() { # ${1} = relpath, ${2} = output .tar.gz, ${3} = kind (file|dir); run from CWD
     local rel="${1}" out="${2}" kind="${3:-}"
+    # SYMLINKS: directories are archived WITHOUT -h, single files WITH it.
+    #
+    # The rule is that the archive and content_sha256 must describe the same bytes.
+    #
+    #   dir  no -h   a symlink inside the tree is stored as a symlink and restores
+    #                as one. content_sha256 for a dir is the tarball's hash, so it
+    #                always matches whatever the tarball contains. Both directory
+    #                branches now agree.
+    #   file -h      a single-file target is stored as its TARGET'S BYTES and
+    #                restores as a regular file, and content_sha256 is
+    #                `openssl dgst` of the same path — which also follows the link.
+    #                Archive and hash therefore describe the same bytes.
+    #
+    # Measured why the directory branch cannot keep -h: a tree containing
+    # `kk -> kk.sh` archived WITH -h stores `./kk` as a regular member and then
+    # records `./kk.sh` as a HARDLINK member ("hrw-r--r-- ./kk.sh link to ./kk");
+    # restore refuses type `h`, so the asset is created and cannot be opened.
+    # Without -h the symlink round-trips byte-identical.
+    #
+    # Measured why the single-file branch cannot drop -h: without it the payload
+    # becomes the link while content_sha256 stays the target's content, and
+    # --check cannot see the disagreement. Changing that means redefining what a
+    # single-file symlink asset IS, not just removing a flag.
     if [[ "${kind}" == "dir" ]]; then
         if [[ "${rel}" == /* ]]; then
             # absolute stored path (current directory): archive its contents
             # as relative "./..." members so restore can promote them
-            tar -c -h -I 'gzip -n' --sort=name --exclude="./${KK_DIR_NAME}" -C "${rel}" . > "${out}"
+            tar -c -I 'gzip -n' --sort=name --exclude="./${KK_DIR_NAME}" -C "${rel}" . > "${out}"
         else
             # never archive the vault itself when it sits inside the path
             tar -c -I 'gzip -n' --sort=name --exclude="${rel}/${KK_DIR_NAME}" -- "${rel}" > "${out}"
@@ -1957,12 +1980,12 @@ assets_inventory_print_table() {
         return 1
     fi
     mapfile -t rows < "${KK_ASSETS_INVENTORY_FILE}"
-    printf '%-3s %-36s %-5s %-30s %-12s %s\n' "#" "asset" "kind" "path" "size" "created"
+    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
     local r i asset epath kind size created csha
     for r in "${rows[@]}"; do
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${r}"
-        printf '%-3s %-36s %-5s %-30s %-12s %s\n' \
-            "${i}" "${asset}" "${kind}" "${epath:0:30}" "${size}" "$(print_timestamp_canonical "${created}")"
+        printf '%-3s %-36s %-5s %-11s %-32s %s\n' \
+            "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}"
     done
     printf '\n'
     print_info "unlocking ${#rows[@]} asset(s) in ${KK_DIR_NAME} took ${KK_ASSETS_INVENTORY_MILLISECONDS} ms"
@@ -2018,12 +2041,12 @@ assets_inventory_search() { # ${1} = case-insensitive search pattern
         print_info "no ${KK_DIR_NAME} assets matched '${pattern}'"
         return 0
     fi
-    printf '%-3s %-36s %-5s %-30s %-12s %s\n' "#" "asset" "kind" "path" "size" "created"
+    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
     for line in "${hits[@]}"; do
         local i asset epath kind size created csha
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${line}"
         printf '%-3s %-36s %-5s %-30s %-12s %s\n' \
-            "${i}" "${asset}" "${kind}" "${epath:0:30}" "${size}" "$(print_timestamp_canonical "${created}")"
+            "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}" 
     done
 }
 
@@ -2157,12 +2180,12 @@ assets_print() { # ${1} = relpath filter or empty; honors KK_JSON_OUT
         assets_print_json "${rows[@]}"
         return 0
     fi
-    printf '%-3s %-36s %-5s %-30s %-12s %s\n' "#" "asset" "kind" "path" "size" "created"
+    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
     local r i asset epath kind size created csha
     for r in "${rows[@]}"; do
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${r}"
         printf '%-3s %-36s %-5s %-30s %-12s %s\n' \
-            "${i}" "${asset}" "${kind}" "${epath:0:30}" "${size}" "$(print_timestamp_canonical "${created}")"
+            "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}"
     done
 }
 
