@@ -763,8 +763,9 @@ aborting() {
 }
 
 usage() {
-    echo
     cat << EOF
+kk-provenance - knock knock, who's there? provenance. provenance, who?
+
 usage: $0 <directory> [flags]
 
 flags:
@@ -788,10 +789,9 @@ flags:
     -y, --yes                               automatically answer 'yes' to prompts
     -n, --no                                automatically answer 'no' to prompts
 EOF
-    echo
     if [ -n "${1:-}" ]; then
-        echo "${1:-}"
         echo
+        echo "${1:-}"
     fi
     exit 2
 }
