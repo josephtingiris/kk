@@ -255,7 +255,6 @@ kk_provenance_init() {
 
     export KK_PROVENANCE_REMOTES="${KK_PROVENANCE_REMOTES:-"github gitlab"}"
 
-    echo
     env | grep KK_PROVENANCE_ | sort
 }
 
@@ -351,7 +350,7 @@ kk_provenance_main() {
 
     echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) kk.sh ls"
     if ! kk_ls_out="$("${KK_PROVENANCE_KK_SH}" ls --json 2>&1)"; then
-        echo "${kk_ls_out}"
+        [ -n "${kk_ls_out}" ] && echo "${kk_ls_out}"
         aborting "kk.sh ls failed for ${KK_DIR}"
     fi
     if [ "$(printf '%s' "${kk_ls_out}" | tr -d '[:space:]')" = '[]' ]; then
@@ -377,8 +376,6 @@ kk_provenance_main() {
         aborting "'${KK_DIR}/.git' directory not found (try kk-provenance.sh ${KK_PROVENANCE_PWD} --init)"
     fi
 
-    echo
-
     # --log
     if [ ${KK_DIR_LOG} -eq 1 ]; then
         if [ "${KK_PROVENANCE_ASSET_MODE}" == 'private' ]; then
@@ -388,6 +385,7 @@ kk_provenance_main() {
         fi
 
         local git_log_rc=0
+        echo
         echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) git --no-pager log"
         echo
         git --no-pager log
@@ -399,6 +397,7 @@ kk_provenance_main() {
 
     # --resync
     if [ ${KK_DIR_RESYNC} -eq 1 ]; then
+        echo
         echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) resync"
         echo
 
@@ -477,6 +476,7 @@ kk_provenance_main() {
         fi
     fi
 
+    echo
     echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) git remote -v"
     echo
     git remote -v 2>&1 || aborting "git remote -v failed"
