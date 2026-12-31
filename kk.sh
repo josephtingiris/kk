@@ -21,7 +21,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="306c9ca019d243841d60f92b0b3116b5ec1a0921281b5daf5f5f7cce38dcc2b2e5c4419bbae21ceeef6fd399cf564ac2a029d161f9040446579352942cf8f82f"
+readonly _KK_CHECKSUM_HASH="d5c2690659e3869e9200cc2a6ea50b7f155cab939b3a18e4d85a2664202031141c4c555f9fb7ef91cef9c248d0c1c0ae7f191922e5e1c12f05034c575d4491e4"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -155,6 +155,9 @@ readonly KK_INTEGRITY_DIGEST="sha512" # inner plaintext-integrity hash
 readonly KK_KDF_ALGO="pbkdf2"
 readonly KK_KDF_DIGEST="sha512"
 readonly KK_KDF_VERSION="v1"
+
+readonly -a KK_HEADER_VERSIONS_SUPPORTED=("0.2.9")
+
 readonly KK_MAC_DIGEST="sha512"
 readonly KK_MAGIC="49084249083"        # 2147483647 ;)
 readonly KK_METADATA_MAX_BYTES=1048576 # 1 MiB cap on encrypted metadata block
@@ -1538,8 +1541,13 @@ asset_metadata_validate_header() { # ${1} = decoded public header text
         aborting "asset header has an unknown magic: '${got}' (this asset is corrupt or was not written by kk)"
 
     got=$(asset_metadata_get "${1}" version)
-    [[ "${got}" == "${KK_VERSION}" ]] ||
-        aborting "asset was written by kk version '${got}'; this is ${KK_VERSION} (a newer kk may be able to open it)"
+    local supported=0 v
+    for v in "${KK_HEADER_VERSIONS_SUPPORTED[@]}"; do
+        [[ "${got}" == "${v}" ]] && { supported=1; break; }
+    done
+    if ((supported == 0)); then
+        aborting "asset was written by kk version '${got}'; this build reads ${KK_HEADER_VERSIONS_SUPPORTED[*]} (a newer kk may be able to open it)"
+    fi
 
     got=$(asset_metadata_get "${1}" cipher)
     [[ "${got}" == "${KK_CIPHER}" ]] ||
@@ -1553,8 +1561,9 @@ asset_metadata_validate_header() { # ${1} = decoded public header text
 KK_ITER=""
 asset_metadata_get_iter() { # ${1} = decoded public header text -> sets KK_ITER
     local iter
+    KK_ITER=""
     iter=$(asset_metadata_get "${1}" iter)
-    if ! [[ "${iter}" =~ ^[0-9]+$ ]] || ((iter < 1)) || ((iter > 100000000)); then
+    if ! [[ "${iter}" =~ ^[1-9][0-9]*$ ]] || ((10#${iter} < 1)) || ((10#${iter} > 100000000)); then
         aborting "asset header has an invalid iteration count: '${iter}' (the asset is corrupt, not the passphrase)"
     fi
     KK_ITER="${iter}"
@@ -2826,26 +2835,43 @@ kk_update_checksum_hash() {
 selftest() {
     print_info "selftest starting..."
     local tmp rc=0
+    local -a selftest_asset=()
     assembly_namespace_ensure
     tmp="${KK_DIR_STAGE}/selftest"
     rm -rf -- "${tmp}"
     mkdir -p -- "${tmp}" || aborting "failed to create selftest workspace '${tmp}'"
+    local selftest_vault="${tmp}/vault"
+    mkdir -p -- "${selftest_vault}" || aborting "failed to create selftest vault '${selftest_vault}'"
+    chmod 700 -- "${selftest_vault}" || aborting "failed to secure selftest vault '${selftest_vault}'"
     (
         cd "${tmp}" || exit 1
+        local -a st=(bash "${BASH_SOURCE[0]}" --kk-dir "${selftest_vault}")
+        local ppfile="${tmp}/pp"
+        ( umask 077; printf 'kk-selftest\n' > "${ppfile}" ) || exit 1
+        local ppfile_bad="${tmp}/pp.bad"
+        ( umask 077; printf 'wrong-passphrase\n' > "${ppfile_bad}" ) || exit 1
+        unset KK_SESSION
         printf 'knock knock\n' > selftest.txt
         cp selftest.txt selftest.orig
         m1=$(stat -c %Y selftest.txt)
-        if ! (KK_PP="kk-selftest" kk_call asset_encrypt "selftest.txt"); then exit 1; fi
+        if ! "${st[@]}" selftest.txt --encrypt --ppfile "${ppfile}"; then exit 1; fi
         rm -f selftest.txt || aborting "failed to remove selftest.txt"
-        if ! (KK_PP="kk-selftest" kk_call asset_decrypt "selftest.txt"); then exit 1; fi
+        if ! "${st[@]}" selftest.txt --decrypt --yes --ppfile "${ppfile}"; then exit 1; fi
         cmp -s selftest.txt selftest.orig || exit 1
         if [[ "$(stat -c %Y selftest.txt)" != "${m1}" ]]; then exit 1; fi
-        if (KK_PP="wrong-passphrase" kk_call asset_decrypt "selftest.txt") 2> /dev/null; then exit 1; fi
+        if "${st[@]}" selftest.txt --decrypt --yes --ppfile "${ppfile_bad}" 2> /dev/null; then exit 1; fi
         local e hlen
-        e=$(ls -1 .kk/*.kk | head -n 1)
+        # the asset is in the selftest vault, not in ./.kk
+        mapfile -t selftest_asset < <(ls -1 "${selftest_vault}"/*.kk 2> /dev/null)
+        # FAIL if the tamper step has nothing to tamper with
+        if ((${#selftest_asset[@]} == 0)); then
+            print_error "selftest: no asset found in '${selftest_vault}' - the tamper check cannot run"
+            exit 1
+        fi
+        e="${selftest_asset[0]}"
         hlen=$(head -n 1 "${e}" | wc -c)
         printf 'X' | dd of="${e}" bs=1 seek="$((hlen + 30))" conv=notrunc 2> /dev/null
-        if (KK_PP="kk-selftest" kk_call asset_decrypt "selftest.txt") 2> /dev/null; then exit 1; fi
+        if "${st[@]}" selftest.txt --decrypt --yes --ppfile "${ppfile}" 2> /dev/null; then exit 1; fi
         print_info "selftest: round-trip OK, wrong-passphrase rejected, tamper rejected"
     ) || rc=${?}
 
