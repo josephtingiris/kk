@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: 2026 Joseph Tingiris
 #
 # kk-provenance - knock knock, who's there? provenance. provenance, who?
 #

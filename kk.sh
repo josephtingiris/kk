@@ -1,4 +1,6 @@
 #!/usr/bin/bash
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: 2026 Joseph Tingiris
 #
 # kk - knock knock, who's there?
 #

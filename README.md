@@ -502,7 +502,10 @@ Feature planning remains subject to change. The socket mode (`kk <host:port>`) i
 
 # License
 
-MIT. See `LICENSE.txt`.
+BSD 3-Clause. See `LICENSE.md`.
+
+Copyright (c) 2026 Joseph Tingiris. The full text is in that file, and it is the
+only license that applies to this repository.
 
 ---
 
