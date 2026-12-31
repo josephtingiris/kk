@@ -55,11 +55,11 @@ set -euo pipefail
 # configuration
 #
 
-BITCOIND_RPC_HOST="${BITCOIND_RPC_HOST:-'localhost'}"
-BITCOIND_RPC_CIDR="${BITCOIND_RPC_CIDR:-'192.168.1.0/24'}"
-BITCOIND_RPC_PORT="${BITCOIND_RPC_PORT:-'8333'}"
-BITCOIND_RPC_USER="${BITCOIND_RPC_USER:-'bitcoin'}"
-BITCOIND_RPC_PASS="${BITCOIND_RPC_PASS:-'bitcoin'}"
+BITCOIND_RPC_HOST="${BITCOIND_RPC_HOST:-localhost}"
+BITCOIND_RPC_CIDR="${BITCOIND_RPC_CIDR:-192.168.1.0/24}"
+BITCOIND_RPC_PORT="${BITCOIND_RPC_PORT:-8333}"
+BITCOIND_RPC_USER="${BITCOIND_RPC_USER:-bitcoin}"
+BITCOIND_RPC_PASS="${BITCOIND_RPC_PASS:-bitcoin}"
 
 VERBOSE="${VERBOSE:-0}" # 0=quiet, 1=verbose, 2=debug
 
@@ -132,7 +132,7 @@ kk_provenance_vault_init() (
     touch .gitignore
     grep -qxF "${ign}" .gitignore || printf '%s\n' "${ign}" >> .gitignore
     LC_ALL=C sort -u .gitignore -o .gitignore
-    git rm --cached --quiet -- "${public_dir}" 2> /dev/null || true
+    git rm -r --cached --quiet -- "${public_dir}" 2> /dev/null || true
 
     # the vault carries origin only; non-origin remotes are the public mirror's business, not the vault's
     local r
@@ -366,7 +366,7 @@ kk_provenance_main() {
 
         if kk_provenance_ask_yn "NOTICE: seal new provenance for '${KK_PROVENANCE_DIR}'"; then
             echo
-            "${KK_PROVENANCE_KK_SH}" ${KK_PROVENANCE_DIR} --force
+            "${KK_PROVENANCE_KK_SH}" "${KK_PROVENANCE_DIR}" --force
         fi
     fi
 
@@ -426,7 +426,7 @@ kk_provenance_main() {
                 done < <(git remote -v | grep push | awk '{print $1}' | sort)
                 unset -v resync_remote
 
-                echo "# [${PWD}] (${resync_remote}) git status"
+                echo "# [${PWD}] (${KK_PROVENANCE_ASSET_MODE}) git status"
                 echo
                 git status || aborting "git status failed"
                 echo
@@ -520,20 +520,31 @@ kk_provenance_main() {
             fi
 
             if [ ${verify_rc} -eq 0 ] && [ "${verify_as_of}" != '' ] && [ "${verify_block}" != '' ]; then
-                # NOTE: ots uprade will create a .bak file of the pending .ots; unverified .ots files are smaller (~840 bytes)
-                ots upgrade "${kk_file}.ots" &> /dev/null || aborting "ots upgrade ${kk_file}.ots failed (does its .bak file exist?)"
-                ots --no-cache verify "${kk_file}.ots" -f "${kk_file}" &> /dev/null || aborting "ots verify ${kk_file}.ots -f ${kk_file} failed (encore)"
                 echo "+ ${PWD}/${kk_file}.ots - verify - [${verify_block}] (${verify_as_of}) - OK"
             else
-                if [ ${KK_PROVENANCE_WAIT} -eq 1 ]; then
-                    echo "+ ${PWD}/${kk_file}.ots - verify - [rc=${verify_rc}] (wait)"
+                # PENDING: the calendars have the hash, Bitcoin has not confirmed it yet.
+                echo "+ ${PWD}/${kk_file}.ots - verify - [rc=${verify_rc}] (pending)"
+                echo
+                ots upgrade "${kk_file}.ots" 2>&1 || true
+
+                verify_raw="$(ots --no-cache verify "${kk_file}.ots" -f "${kk_file}" 2>&1)" || verify_rc=${?}
+                verify_raw="$(printf '%s\n' "${verify_raw}" | grep -E '^Success(.*)as of ' || true)"
+                verify_as_of="$(printf '%s\n' "${verify_raw}" | awk -F'as of ' '{print $NF}')"
+                verify_block="$(printf '%s\n' "${verify_raw}" | awk -F'block ' '{print $NF}' | awk '{print $1}')"
+                if ! [[ "${verify_block}" =~ ^[0-9]+$ ]]; then
+                    verify_as_of=''
+                    verify_block=''
+                fi
+
+                if [ "${verify_block}" != '' ]; then
+                    echo "+ ${PWD}/${kk_file}.ots - verify - [${verify_block}] (${verify_as_of}) - OK after upgrade"
+                elif [ ${KK_PROVENANCE_WAIT} -eq 1 ]; then
+                    echo "+ ${PWD}/${kk_file}.ots - still pending (wait)"
                     echo
-                    ots --no-cache --wait verify "${kk_file}.ots" -f "${kk_file}" 2>&1
+                    ots --no-cache --wait verify "${kk_file}.ots" -f "${kk_file}" 2>&1 || true
                 else
-                    echo "+ ${PWD}/${kk_file}.ots - verify - [rc=${verify_rc}] (try again later)"
+                    echo "+ ${PWD}/${kk_file}.ots - still pending (try again later)"
                     echo
-                    # a PENDING stamp is the normal state right after stamping: the calendars have it, Bitcoin has not confirmed it yet. That is
-                    # not a failure, so the verify output is shown and the script carries on. `|| true` keeps `set -e` from treating it as one.
                     ots --no-cache verify "${kk_file}.ots" -f "${kk_file}" 2>&1 || true
                 fi
 
@@ -559,20 +570,17 @@ kk_provenance_main() {
                 aborting "'${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}' directory not found (try kk-provenance.sh ${KK_PROVENANCE_PWD} --init --assets private)"
             fi
 
-            if [ ! -f "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.sha256" ] && [ -r "${KK_DIR}/${kk_file}.sha256" ]; then
-                echo "+ ${PWD}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.sha256 - copying"
-                cp "${kk_file}.sha256" "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.sha256" || aborting "cp ${kk_file}.sha256 ${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.sha256 failed"
-            fi
-
-            if [ ! -f "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots" ] && [ -r "${KK_DIR}/${kk_file}.ots" ]; then
-                echo "+ ${PWD}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots - copying"
-                cp "${kk_file}.ots" "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots" || aborting "cp ${kk_file}.ots ${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots failed"
-            fi
-
-            if [ ! -f "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots.bak" ] && [ -r "${KK_DIR}/${kk_file}.ots.bak" ]; then
-                echo "+ ${PWD}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots.bak - copying"
-                cp "${kk_file}.ots.bak" "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots.bak" || aborting "cp ${kk_file}.ots.bak ${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${kk_file}.ots.bak failed"
-            fi
+            local pub_file
+            for pub_file in "${kk_file}.sha256" "${kk_file}.ots" "${kk_file}.ots.bak"; do
+                [ -r "${KK_DIR}/${pub_file}" ] || continue
+                if [ ! -f "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${pub_file}" ] \
+                   || ! cmp -s "${KK_DIR}/${pub_file}" "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${pub_file}"; then
+                    echo "+ ${PWD}/${KK_PROVENANCE_PUBLIC_DIR}/${pub_file} - copying"
+                    cp "${KK_DIR}/${pub_file}" "${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${pub_file}" \
+                        || aborting "cp ${KK_DIR}/${pub_file} ${KK_DIR}/${KK_PROVENANCE_PUBLIC_DIR}/${pub_file} failed"
+                fi
+            done
+            unset -v pub_file
         fi
 
         echo
@@ -686,6 +694,9 @@ kk_provenance_arguments_parse() {
     while [[ ${i} -le ${#} ]]; do
         case "${!i}" in
             -a | --assets)
+                if ((i + 1 > $#)); then
+                    usage "error: --assets requires an argument (private|public)"
+                fi
                 i=$((i + 1))
                 export KK_PROVENANCE_ASSET_MODE="${!i}"
                 i=$((i + 1))
