@@ -575,6 +575,30 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     [ ! -L link.txt ]
 }
 
+@test "full: a cwd asset records $PWD and restores into the cwd" {
+# bats test_tags=full,stress
+# `kk .` used to record the PHYSICAL path of the cwd, so `ls` showed
+# /mnt/t1/.../prj/kk where the shell said ~/prj/kk (a symlink). The stored path
+# is what restore targets, so it should be what the user meant: `.`.
+    mkdir -p tree
+    echo "content" > tree/a.txt
+    mkdir -p tree/sub && echo "nested" > tree/sub/b.txt
+    cd tree || return 1
+    run "$KK" . --encrypt --ppfile "$WORKDIR/pp"
+    [ "$status" -eq 0 ]
+    run "$KK" ls --json --ppfile "$WORKDIR/pp"
+    [ "$status" -eq 0 ]
+    # the recorded path is the LOGICAL absolute path ($PWD), not "." and not the
+    # physical path — this tree is not symlinked, so $PWD and the realpath agree
+    [[ "$output" == *'"path": "'"$PWD"'"'* ]]
+    rm -rf a.txt sub
+    run "$KK" . --decrypt --yes --ppfile "$WORKDIR/pp"
+    [ "$status" -eq 0 ]
+    [ "$(cat a.txt)" = "content" ]
+    [ "$(cat sub/b.txt)" = "nested" ]
+    cd "$WORKDIR" || return 1
+}
+
 @test "full: a directory containing an internal symlink round-trips" {
 # bats test_tags=full,stress
 # Regression: a tree holding `kk -> kk.sh` used to archive WITH tar -h, which

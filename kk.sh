@@ -19,7 +19,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="bf0f8da189e9a237418fab06fb85bc2199d633393ec1da07572fa5f1a3150a0358928fab2d3e661cd931cc24eaf0ce151c43a065f935bbf55dbc5efb1365f8f5"
+readonly _KK_CHECKSUM_HASH="417cccd934b5fb6743bf10381e3c02c6bb7ac0185eaa5871e58020f56409eb9a5f60e52e41a3a0c1ec5297907aa26e55647e41e72892d8cc8b117eb6cc4438b2"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -86,6 +86,9 @@ readonly KK_ASSET_PERMISSIONS=600
 readonly KK_AUTH_SCHEME="etm-hmac-sha512-kk-0.1"
 readonly KK_CIPHER="aes-256-cbc" # inner cipher (AEAD/GCM unsupported by openssl enc)
 readonly KK_COLLISION_RETRIES=16
+
+# the column layout for every asset table (ls, check, the selection menu).
+readonly KK_TABLE_FORMAT='%-3s %-36s %-5s %-11s %-32s %s\n'
 
 # precedence, most explicit first:
 #
@@ -308,19 +311,24 @@ print_json_escape() {
 }
 
 # normalize a target path for kk
-print_path() { # ${1} = raw path -> stored path (absolute physical path when CWD)
-    local raw="${1}" abs real_pwd
+print_path() { # ${1} = raw path -> stored path
+    local raw="${1}" abs real_pwd logical_pwd
     local -a parts=()
     local comp old_ifs="${IFS}"
     real_pwd=$(realpath -m -- "${PWD}") || aborting "cannot resolve current directory: ${PWD}"
+    logical_pwd="${PWD}"
     abs=$(realpath -m -- "${raw}") ||
         aborting "cannot resolve path: ${raw}"
+    # the safety check compares physical-to-physical, so a symlinked CWD cannot
+    # be used to smuggle a path in from outside the tree
     case "${abs}" in
         "${real_pwd}" | "${real_pwd}"/*) ;;
         *) aborting "path '${raw}' is outside the current directory (${PWD}); refusing" ;;
     esac
     if [[ "${abs}" == "${real_pwd}" ]]; then
-        printf '%s\n' "${real_pwd}"
+        # the raw path names the current directory itself: record the LOGICAL
+        # absolute path, which is what the shell reports and what the user means
+        printf '%s\n' "${logical_pwd}"
         return 0
     fi
     if [[ "${raw}" == /* ]]; then
@@ -403,29 +411,6 @@ print_warning() { printf 'kk: warning: %s\n' "${*}" >&2; }
 # archive a path as a deterministic gzip-compressed tarball
 tar_gzip() { # ${1} = relpath, ${2} = output .tar.gz, ${3} = kind (file|dir); run from CWD
     local rel="${1}" out="${2}" kind="${3:-}"
-    # SYMLINKS: directories are archived WITHOUT -h, single files WITH it.
-    #
-    # The rule is that the archive and content_sha256 must describe the same bytes.
-    #
-    #   dir  no -h   a symlink inside the tree is stored as a symlink and restores
-    #                as one. content_sha256 for a dir is the tarball's hash, so it
-    #                always matches whatever the tarball contains. Both directory
-    #                branches now agree.
-    #   file -h      a single-file target is stored as its TARGET'S BYTES and
-    #                restores as a regular file, and content_sha256 is
-    #                `openssl dgst` of the same path — which also follows the link.
-    #                Archive and hash therefore describe the same bytes.
-    #
-    # Measured why the directory branch cannot keep -h: a tree containing
-    # `kk -> kk.sh` archived WITH -h stores `./kk` as a regular member and then
-    # records `./kk.sh` as a HARDLINK member ("hrw-r--r-- ./kk.sh link to ./kk");
-    # restore refuses type `h`, so the asset is created and cannot be opened.
-    # Without -h the symlink round-trips byte-identical.
-    #
-    # Measured why the single-file branch cannot drop -h: without it the payload
-    # becomes the link while content_sha256 stays the target's content, and
-    # --check cannot see the disagreement. Changing that means redefining what a
-    # single-file symlink asset IS, not just removing a flag.
     if [[ "${kind}" == "dir" ]]; then
         if [[ "${rel}" == /* ]]; then
             # absolute stored path (current directory): archive its contents
@@ -1211,8 +1196,17 @@ asset_decrypt() { # ${1} = relpath filter or empty, ${2} = restore relpath or em
         restore_rel="${restore_rel%/}/${rel##*/}"
     fi
     asset_decrypt_payload "${hdr}" "${meta}" "${f}" "${asset}" "${KK_DIR_STAGE}/payload.tar.gz"
+    local restore_is_cwd=false
+    case "${restore_rel}" in
+        . | ./ | "${PWD}" | "${PWD}/") restore_is_cwd=true ;;
+    esac
     if [[ -d "${restore_rel}" && -n "$(ls -A "${restore_rel}" 2> /dev/null)" ]]; then
-        aborting "refusing to overwrite non-empty directory '${restore_rel}'"
+        if ${restore_is_cwd}; then
+            asset_prompt_confirm "restore into the current directory '${restore_rel}'? existing files with the same names will be replaced" ||
+                aborting "aborted - nothing extracted (use --force to skip confirmation)"
+        else
+            aborting "refusing to overwrite non-empty directory '${restore_rel}'"
+        fi
     fi
     if [[ -e "${restore_rel}" ]]; then
         asset_prompt_confirm "'${restore_rel}' already exists - overwrite it?" ||
@@ -1242,7 +1236,7 @@ asset_decrypt() { # ${1} = relpath filter or empty, ${2} = restore relpath or em
     fi
     local -a assembly_restore_entries=()
     local assembly_restore_name
-    if [[ "${rel}" == /* || "${restore_rel}" == /* ]]; then
+    if [[ "${rel}" == /* || "${restore_rel}" == /* ]] || ${restore_is_cwd}; then
         if [[ ! -d "${restore_rel}" ]]; then
             mkdir -p -- "${restore_rel}" || aborting "failed to create restore directory '${restore_rel}'"
         fi
@@ -1980,11 +1974,11 @@ assets_inventory_print_table() {
         return 1
     fi
     mapfile -t rows < "${KK_ASSETS_INVENTORY_FILE}"
-    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
+    printf "${KK_TABLE_FORMAT}" "#" "asset" "kind" "size" "created" "path"
     local r i asset epath kind size created csha
     for r in "${rows[@]}"; do
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${r}"
-        printf '%-3s %-36s %-5s %-11s %-32s %s\n' \
+        printf "${KK_TABLE_FORMAT}" \
             "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}"
     done
     printf '\n'
@@ -2041,11 +2035,11 @@ assets_inventory_search() { # ${1} = case-insensitive search pattern
         print_info "no ${KK_DIR_NAME} assets matched '${pattern}'"
         return 0
     fi
-    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
+    printf "${KK_TABLE_FORMAT}" "#" "asset" "kind" "size" "created" "path"
     for line in "${hits[@]}"; do
         local i asset epath kind size created csha
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${line}"
-        printf '%-3s %-36s %-5s %-30s %-12s %s\n' \
+        printf "${KK_TABLE_FORMAT}" \
             "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}" 
     done
 }
@@ -2180,11 +2174,11 @@ assets_print() { # ${1} = relpath filter or empty; honors KK_JSON_OUT
         assets_print_json "${rows[@]}"
         return 0
     fi
-    printf '%-3s %-36s %-5s %-11s %-32s %s\n' "#" "asset" "kind" "size" "created" "path"
+    printf "${KK_TABLE_FORMAT}" "#" "asset" "kind" "size" "created" "path"
     local r i asset epath kind size created csha
     for r in "${rows[@]}"; do
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${r}"
-        printf '%-3s %-36s %-5s %-30s %-12s %s\n' \
+        printf "${KK_TABLE_FORMAT}" \
             "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}"
     done
 }
