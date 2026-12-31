@@ -21,7 +21,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="b01805d2944f60ad641be884a95e63d6c1011a4f63317ce7a9b8363d91d3dd7ee3d3ca5bd79149de5bdad8fc961fc7738ecc5a110525b98c1729075ab67004d7"
+readonly _KK_CHECKSUM_HASH="306c9ca019d243841d60f92b0b3116b5ec1a0921281b5daf5f5f7cce38dcc2b2e5c4419bbae21ceeef6fd399cf564ac2a029d161f9040446579352942cf8f82f"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -1290,8 +1290,10 @@ asset_decrypt_payload() { # ${1} = decoded public header text, ${2} = decoded lo
     asset_get_payload "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/enc.bin"
     asset_payload_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc" "${KK_DIR_STAGE}/enc.bin"
     # decrypt with the iteration count THE ASSET RECORDS, not the current default.
+    asset_metadata_validate_header "${hdr}"
+    asset_metadata_get_iter "${hdr}"
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "$(asset_metadata_get_iter "${hdr}")" -pass stdin \
+        -iter "${KK_ITER}" -pass stdin \
         -in "${KK_DIR_STAGE}/enc.bin" -out "${payload_out}" 2> /dev/null ||
         aborting "decryption failed (wrong passphrase or corrupted asset)"
     asset_metadata_check_payload_hash "${meta}" "${payload_out}" "${asset_name}"
@@ -1467,10 +1469,17 @@ asset_get_selection() { # ${1} = relpath filter or empty -> echoes asset name
     assets_print_tsv "${1:-}" "${row_file}"
     mapfile -t rows < "${row_file}"
     if ((${#rows[@]} == 0)); then
-        if [[ -n "${1:-}" ]]; then
-            aborting "no selectable ${KK_DIR_NAME} assets found for '${1}'"
+        local unlock_note='' present_note=''
+        if ((KK_ASSETS_INVENTORY_UNLOCK_ERRORS > 0)); then
+            unlock_note=" (${KK_ASSETS_INVENTORY_UNLOCK_ERRORS} asset(s) failed metadata authentication - wrong passphrase, or damaged assets)"
         fi
-        aborting "no selectable ${KK_DIR_NAME} assets found"
+        if [[ -s "${KK_ASSETS_INVENTORY_FILE}" ]]; then
+            present_note=" (the vault holds $(wc -l < "${KK_ASSETS_INVENTORY_FILE}") asset(s); none matched)"
+        fi
+        if [[ -n "${1:-}" ]]; then
+            aborting "no ${KK_DIR_NAME} assets could be selected for '${1}'${unlock_note}${present_note}"
+        fi
+        aborting "no ${KK_DIR_NAME} assets could be selected${unlock_note}${present_note}"
     fi
     local asset
     if ((${#rows[@]} == 1)); then
@@ -1521,13 +1530,34 @@ asset_hmac_input_build() { # ${1} = canonical header text, ${2} = output file, $
 }
 
 # read and validate the iteration count from an asset header
-asset_metadata_get_iter() { # ${1} = decoded public header text -> validated iteration count
+asset_metadata_validate_header() { # ${1} = decoded public header text
+    local got
+
+    got=$(asset_metadata_get "${1}" magic)
+    [[ "${got}" == "${KK_MAGIC}" ]] ||
+        aborting "asset header has an unknown magic: '${got}' (this asset is corrupt or was not written by kk)"
+
+    got=$(asset_metadata_get "${1}" version)
+    [[ "${got}" == "${KK_VERSION}" ]] ||
+        aborting "asset was written by kk version '${got}'; this is ${KK_VERSION} (a newer kk may be able to open it)"
+
+    got=$(asset_metadata_get "${1}" cipher)
+    [[ "${got}" == "${KK_CIPHER}" ]] ||
+        aborting "asset header names an unsupported cipher: '${got}'"
+
+    got=$(asset_metadata_get "${1}" kdf)
+    [[ "${got}" == "${KK_KDF_ALGO}-${KK_KDF_DIGEST}-${KK_KDF_VERSION}" ]] ||
+        aborting "asset header names an unsupported kdf: '${got}'"
+}
+
+KK_ITER=""
+asset_metadata_get_iter() { # ${1} = decoded public header text -> sets KK_ITER
     local iter
     iter=$(asset_metadata_get "${1}" iter)
     if ! [[ "${iter}" =~ ^[0-9]+$ ]] || ((iter < 1)) || ((iter > 100000000)); then
-        aborting "asset header has an invalid iteration count: '${iter}'"
+        aborting "asset header has an invalid iteration count: '${iter}' (the asset is corrupt, not the passphrase)"
     fi
-    printf '%s\n' "${iter}"
+    KK_ITER="${iter}"
 }
 
 # derive an asset authentication key from the passphrase and salt
@@ -1541,27 +1571,37 @@ asset_hmac_key_calc() { # ${1} = auth salt hex, ${2} = iteration count -> lowerc
     printf '%s\n' "${keyhex}"
 }
 
-# check the authenticated metadata tag before decryption
-asset_metadata_check_auth() { # ${1} = decoded public header text, ${2} = metadata ciphertext file
+# verify the authenticated metadata tag. Returns 0 when it matches, 1 when it does not
+asset_metadata_auth_ok() { # ${1} = decoded public header text, ${2} = metadata ciphertext file
     local hdr="${1}" ciphertext="${2}"
     local auth_scheme auth_salt expected actual keyhex auth_input auth_meta
     assembly_namespace_ensure
     auth_scheme=$(asset_metadata_get "${hdr}" auth_scheme)
-    if [[ "${auth_scheme}" != "${KK_AUTH_SCHEME}" ]]; then
-        aborting "asset is missing authenticated metadata; re-encrypt it with a current kk version"
-    fi
+    [[ "${auth_scheme}" == "${KK_AUTH_SCHEME}" ]] || return 1
     auth_salt=$(asset_metadata_get "${hdr}" metadata_auth_salt)
     expected=$(asset_metadata_get "${hdr}" metadata_hmac)
-    [[ -n "${auth_salt}" && -n "${expected}" ]] || aborting "asset authentication metadata incomplete - refusing to decrypt"
-    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get_iter "${hdr}")")
+    [[ -n "${auth_salt}" && -n "${expected}" ]] || return 1
+    asset_metadata_validate_header "${hdr}"
+    asset_metadata_get_iter "${hdr}"
+    keyhex=$(asset_hmac_key_calc "${auth_salt}" "${KK_ITER}")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
     auth_input="${KK_DIR_STAGE}/auth-input.bin"
     asset_hmac_input_build "${auth_meta}" "${auth_input}" "${ciphertext}"
     actual=$(asset_hmac_calc "${keyhex}" "${auth_input}")
-    rm -f -- "${auth_input}" || aborting "failed to remove temporary auth input file '${auth_input}'"
-    if [[ "${actual}" != "$(printf '%s' "${expected}" | tr '[:upper:]' '[:lower:]')" ]]; then
-        aborting "decryption failed (wrong passphrase or corrupted asset)"
+    rm -f -- "${auth_input}" || return 1
+    [[ "${actual}" == "$(printf '%s' "${expected}" | tr '[:upper:]' '[:lower:]')" ]]
+}
+
+# the decrypt-path wrapper: same predicate, but a mismatch stops the run and names the two possible causes
+asset_metadata_check_auth() { # ${1} = decoded public header text, ${2} = metadata ciphertext file
+    local hdr="${1}" ciphertext="${2}"
+    local auth_scheme
+    auth_scheme=$(asset_metadata_get "${hdr}" auth_scheme)
+    if [[ "${auth_scheme}" != "${KK_AUTH_SCHEME}" ]]; then
+        aborting "asset is missing authenticated metadata; re-encrypt it with a current kk version"
     fi
+    asset_metadata_auth_ok "${hdr}" "${ciphertext}" ||
+        aborting "decryption failed (wrong passphrase or corrupted asset)"
 }
 
 # check the decrypted payload hash against recorded metadata
@@ -1602,8 +1642,10 @@ asset_metadata_decrypt_into() { # ${1} = decoded public header text, ${2} = asse
     asset_get_metadata_ciphertext "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     asset_metadata_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     # the asset's own iteration count - see the note in asset_decrypt_payload
+    asset_metadata_validate_header "${hdr}"
+    asset_metadata_get_iter "${hdr}"
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "$(asset_metadata_get_iter "${hdr}")" -pass stdin \
+        -iter "${KK_ITER}" -pass stdin \
         -in "${KK_DIR_STAGE}/meta.enc" -out "${KK_DIR_STAGE}/meta.txt" 2> /dev/null ||
         aborting "failed to decrypt asset metadata"
     mapfile -t meta_lines < "${KK_DIR_STAGE}/meta.txt"
@@ -1616,29 +1658,22 @@ asset_metadata_decrypt_into() { # ${1} = decoded public header text, ${2} = asse
 
 # try to decrypt the locked metadata block for an asset into a caller variable
 asset_metadata_decrypt_try_into() { # ${1} = decoded public header text, ${2} = asset file, ${3} = output variable name
-    local actual auth_input auth_meta auth_salt auth_scheme expected hdr keyhex
+    local hdr="${1}"
     local asset_file="${2}" outvar="${3}"
     local -a meta_lines=()
-    hdr="${1}"
+    local auth_scheme
 
     assembly_namespace_ensure
     asset_get_metadata_ciphertext "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/meta.enc"
+
     auth_scheme=$(asset_metadata_get "${hdr}" auth_scheme)
     [[ "${auth_scheme}" == "${KK_AUTH_SCHEME}" ]] || return 1
-    auth_salt=$(asset_metadata_get "${hdr}" metadata_auth_salt)
-    expected=$(asset_metadata_get "${hdr}" metadata_hmac)
-    [[ -n "${auth_salt}" && -n "${expected}" ]] || return 1
-    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get_iter "${hdr}")")
-    auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
-    auth_input="${KK_DIR_STAGE}/auth-input.bin"
-    asset_hmac_input_build "${auth_meta}" "${auth_input}" "${KK_DIR_STAGE}/meta.enc"
-    actual=$(asset_hmac_calc "${keyhex}" "${auth_input}")
-    rm -f -- "${auth_input}" || aborting "failed to remove temporary auth input file '${auth_input}'"
-    if [[ "${actual}" != "$(printf '%s' "${expected}" | tr '[:upper:]' '[:lower:]')" ]]; then
-        return 1
-    fi
+
+    # one call, shared with the decrypt path
+    asset_metadata_auth_ok "${hdr}" "${KK_DIR_STAGE}/meta.enc" || return 1
+
     if ! printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
-        -iter "$(asset_metadata_get_iter "${hdr}")" -pass stdin \
+        -iter "${KK_ITER}" -pass stdin \
         -in "${KK_DIR_STAGE}/meta.enc" -out "${KK_DIR_STAGE}/meta.txt" 2> /dev/null; then
         return 1
     fi
@@ -1668,14 +1703,16 @@ asset_payload_check_auth() { # ${1} = decoded public header text, ${2} = metadat
     auth_salt=$(asset_metadata_get "${hdr}" payload_auth_salt)
     expected=$(asset_metadata_get "${hdr}" payload_hmac)
     [[ -n "${auth_salt}" && -n "${expected}" ]] || aborting "asset payload authentication metadata incomplete - refusing to decrypt"
-    keyhex=$(asset_hmac_key_calc "${auth_salt}" "$(asset_metadata_get_iter "${hdr}")")
+    asset_metadata_validate_header "${hdr}"
+    asset_metadata_get_iter "${hdr}"
+    keyhex=$(asset_hmac_key_calc "${auth_salt}" "${KK_ITER}")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
     auth_input="${KK_DIR_STAGE}/auth-input.bin"
     asset_hmac_input_build "${auth_meta}" "${auth_input}" "${metadata_ciphertext}" "${payload_ciphertext}"
     actual=$(asset_hmac_calc "${keyhex}" "${auth_input}")
     rm -f -- "${auth_input}" || aborting "failed to remove temporary auth input file '${auth_input}'"
     if [[ "${actual}" != "$(printf '%s' "${expected}" | tr '[:upper:]' '[:lower:]')" ]]; then
-        aborting "decryption failed (wrong passphrase or corrupted asset)"
+        aborting "asset payload failed authentication - the payload or its tag was altered (the asset is damaged)"
     fi
 }
 
@@ -1958,7 +1995,7 @@ assets_inventory_build() {
     KK_ASSETS_INVENTORY_UNLOCK_ERRORS=${#unlock_failures[@]}
 
     if [[ ! -s "${KK_ASSETS_INVENTORY_FILE}" ]] && ((${#unlock_failures[@]} > 0)); then
-        aborting "no assets in '${KK_DIR_NAME}' unlocked with the current passphrase"
+        aborting "no assets in '${KK_DIR_NAME}' could be opened (wrong passphrase, or a damaged asset)"
     fi
 
     if [[ -s "${KK_ASSETS_INVENTORY_FILE}" ]] && ((${#unlock_failures[@]} > 0)); then
@@ -2012,7 +2049,7 @@ assets_inventory_print_tsv() {
 # require a complete unlocked inventory for exact-match or mutating actions
 assets_inventory_require_complete() {
     if ((KK_ASSETS_INVENTORY_UNLOCK_ERRORS > 0)); then
-        aborting "some assets in '${KK_DIR_NAME}' did not unlock with the current passphrase; refusing to continue on a partial vault view"
+        aborting "some assets in '${KK_DIR_NAME}' could not be opened; refusing to continue on a partial vault view (${KK_ASSETS_INVENTORY_UNLOCK_ERRORS} asset(s) failed metadata authentication - wrong passphrase, or damaged assets)"
     fi
 }
 
@@ -2165,7 +2202,7 @@ assets_inventory_session_save() {
 # warn when some assets in the current KK_DIR did not unlock with the supplied passphrase
 assets_inventory_warn_unlock_mismatch() {
     local -a assets=("${@}")
-    print_warning "found ${#assets[@]} asset(s) in '${KK_DIR_NAME}' that did not unlock with the current passphrase; listing unlocked assets only:"
+    print_warning "found ${#assets[@]} asset(s) in '${KK_DIR_NAME}' whose metadata did not authenticate; listing the ones that did:"
     printf '%s\n' "${assets[@]}" >&2
 }
 

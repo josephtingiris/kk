@@ -684,7 +684,7 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     rm -f f.txt
     run "$KK" f.txt --decrypt --ppfile ppwrong
     [ "$status" -eq 1 ]
-    [[ "$output" == *"current passphrase"* ]]
+    [[ "$output" == *"could be opened"* ]]
     [ ! -e f.txt ]
 }
 
@@ -1062,7 +1062,7 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     enc a.txt
     run "$KK" ls --ppfile ppwrong
     [ "$status" -eq 1 ]
-    [[ "$output" == *"no assets in '.kk' unlocked with the current passphrase"* ]]
+    [[ "$output" == *"no assets in '.kk' could be opened"* ]]
 }
 
 @test "full: ls warns on mixed passphrases and lists unlocked subset" {
@@ -1083,7 +1083,8 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
 
     run env KK_DIR="$mixed_a" "$KK" ls --ppfile pp
     [ "$status" -eq 0 ]
-    [[ "$output" == *"did not unlock with the current passphrase"* ]]
+    # the warning now names what it measured: metadata authentication, not "opened"
+    [[ "$output" == *"whose metadata did not authenticate"* ]]
     [[ "$output" == *"a.txt"* ]]
     ! [[ "$output" == *"b.txt"* ]]
 }
@@ -1225,7 +1226,7 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     enc alpha.txt
     run "$KK" search alpha --ppfile ppwrong
     [ "$status" -eq 1 ]
-    [[ "$output" == *"no assets in '.kk' unlocked with the current passphrase"* ]]
+    [[ "$output" == *"no assets in '.kk' could be opened"* ]]
 }
 
 @test "full: search requires a pattern argument" {
@@ -1344,7 +1345,7 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     printf '%b' "$tamper_byte" | dd of="$e" bs=1 seek=$((hlen+30)) conv=notrunc 2>/dev/null
     run "$KK" f.txt --decrypt --yes --ppfile pp
     [ "$status" -eq 1 ]
-    [[ "$output" == *"current passphrase"* ]]
+    [[ "$output" == *"could be opened"* ]]
     [ ! -e f.txt ]
 }
 
@@ -1366,7 +1367,7 @@ dec() { run "$KK" "$@" --decrypt --ppfile pp; }
     mv "$e.tmp" "$e"
     run "$KK" f.txt --decrypt --yes --ppfile pp
     [ "$status" -eq 1 ]
-    [[ "$output" == *"current passphrase"* ]]
+    [[ "$output" == *"could be opened"* ]]
     [ ! -e f.txt ]
 }
 
