@@ -21,7 +21,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="ef6da40593d8ac13596dfba143c17a660920650dd0f4205cb92f04c4f4ff5edca2de051eaf7c738d787ac8b11258d0161f5d1c4b79a451cd1d77ee1415eed911"
+readonly _KK_CHECKSUM_HASH="88cfd4f25a608f5dc5e32b7465912043a6f874dff4f986db1d0d2019f52d57bc97d67e1ecc709dd1ce2d8a4bca64e63a2c8b4cce67cb1ed79b69228184289228"
 #
 # -----BEGIN CHECKSUM HASH-----
 
