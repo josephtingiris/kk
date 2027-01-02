@@ -21,7 +21,7 @@
 #
 # dependencies  : bash 4+, awk, gnu coreutils, gnu tar, gzip, openssl 3.5+
 #
-readonly _KK_CHECKSUM_HASH="d5c2690659e3869e9200cc2a6ea50b7f155cab939b3a18e4d85a2664202031141c4c555f9fb7ef91cef9c248d0c1c0ae7f191922e5e1c12f05034c575d4491e4"
+readonly _KK_CHECKSUM_HASH="ef6da40593d8ac13596dfba143c17a660920650dd0f4205cb92f04c4f4ff5edca2de051eaf7c738d787ac8b11258d0161f5d1c4b79a451cd1d77ee1415eed911"
 #
 # -----BEGIN CHECKSUM HASH-----
 
@@ -156,7 +156,7 @@ readonly KK_KDF_ALGO="pbkdf2"
 readonly KK_KDF_DIGEST="sha512"
 readonly KK_KDF_VERSION="v1"
 
-readonly -a KK_HEADER_VERSIONS_SUPPORTED=("0.2.9")
+readonly -a KK_HEADER_VERSIONS_SUPPORTED=("0.1.9" "0.2.9")
 
 readonly KK_MAC_DIGEST="sha512"
 readonly KK_MAGIC="49084249083"        # 2147483647 ;)
@@ -225,8 +225,14 @@ KK_YES_MODE=false
 exit_cleanup() {
     # restore the terminal only when this process is ALLOWED to write to it.
     if [ -n "${KK_STTY}" ]; then
-        ( trap '' TTOU; stty echo &> /dev/null || true ) 2> /dev/null
-        ( trap '' TTOU; stty "${KK_STTY}" &> /dev/null || true ) 2> /dev/null
+        (
+            trap '' TTOU
+            stty echo &> /dev/null || true
+        ) 2> /dev/null
+        (
+            trap '' TTOU
+            stty "${KK_STTY}" &> /dev/null || true
+        ) 2> /dev/null
     fi
 
     if [[ -n "${KK_PENDING_ASSET_FILE:-}" && -e "${KK_PENDING_ASSET_FILE:-}" ]]; then
@@ -505,7 +511,10 @@ kk_runtime_dir_resolve() { # -> a validated private runtime directory on stdout
             chmod 700 -- "${candidate}" 2> /dev/null || continue
         fi
 
-        [[ -O "${candidate}" ]] || { print_warning "runtime dir '${candidate}' is not owned by this user; skipping"; continue; }
+        [[ -O "${candidate}" ]] || {
+            print_warning "runtime dir '${candidate}' is not owned by this user; skipping"
+            continue
+        }
 
         mode=$(stat -c %a -- "${candidate}" 2> /dev/null || true)
         if [[ "${mode}" != "700" ]]; then
@@ -529,7 +538,7 @@ kk_runtime_dir_resolve() { # -> a validated private runtime directory on stdout
 assembly_dir_runtime_ensure() { # -> secure runtime parent directory for assembly namespaces
     local runtime
 
-    runtime=$(kk_runtime_dir_resolve) || \
+    runtime=$(kk_runtime_dir_resolve) ||
         aborting "no usable runtime directory: set KK_RUNTIME_DIR or XDG_RUNTIME_DIR to a directory you own with mode 700 (checked: \$KK_RUNTIME_DIR, \$XDG_RUNTIME_DIR, \${TMPDIR:-/tmp}/kk-runtime-\$(id -u))"
 
     printf '%s/.kk\n' "${runtime}"
@@ -1293,7 +1302,7 @@ asset_decrypt_payload() { # ${1} = decoded public header text, ${2} = decoded lo
     asset_get_payload "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/enc.bin"
     asset_payload_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc" "${KK_DIR_STAGE}/enc.bin"
     # decrypt with the iteration count THE ASSET RECORDS, not the current default.
-    asset_metadata_validate_header "${hdr}"
+    asset_metadata_require_header "${hdr}"
     asset_metadata_get_iter "${hdr}"
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
         -iter "${KK_ITER}" -pass stdin \
@@ -1533,29 +1542,46 @@ asset_hmac_input_build() { # ${1} = canonical header text, ${2} = output file, $
 }
 
 # read and validate the iteration count from an asset header
+KK_HEADER_REASON=""
 asset_metadata_validate_header() { # ${1} = decoded public header text
     local got
+    KK_HEADER_REASON=""
 
     got=$(asset_metadata_get "${1}" magic)
-    [[ "${got}" == "${KK_MAGIC}" ]] ||
-        aborting "asset header has an unknown magic: '${got}' (this asset is corrupt or was not written by kk)"
+    if [[ "${got}" != "${KK_MAGIC}" ]]; then
+        KK_HEADER_REASON="asset header has an unknown magic: '${got}' (this asset is corrupt or was not written by kk)"
+        return 1
+    fi
 
     got=$(asset_metadata_get "${1}" version)
     local supported=0 v
     for v in "${KK_HEADER_VERSIONS_SUPPORTED[@]}"; do
-        [[ "${got}" == "${v}" ]] && { supported=1; break; }
+        [[ "${got}" == "${v}" ]] && {
+            supported=1
+            break
+        }
     done
     if ((supported == 0)); then
-        aborting "asset was written by kk version '${got}'; this build reads ${KK_HEADER_VERSIONS_SUPPORTED[*]} (a newer kk may be able to open it)"
+        KK_HEADER_REASON="asset was written by kk version '${got}'; this build reads ${KK_HEADER_VERSIONS_SUPPORTED[*]} (a newer kk may be able to open it)"
+        return 1
     fi
 
     got=$(asset_metadata_get "${1}" cipher)
-    [[ "${got}" == "${KK_CIPHER}" ]] ||
-        aborting "asset header names an unsupported cipher: '${got}'"
+    if [[ "${got}" != "${KK_CIPHER}" ]]; then
+        KK_HEADER_REASON="asset header names an unsupported cipher: '${got}'"
+        return 1
+    fi
 
     got=$(asset_metadata_get "${1}" kdf)
-    [[ "${got}" == "${KK_KDF_ALGO}-${KK_KDF_DIGEST}-${KK_KDF_VERSION}" ]] ||
-        aborting "asset header names an unsupported kdf: '${got}'"
+    if [[ "${got}" != "${KK_KDF_ALGO}-${KK_KDF_DIGEST}-${KK_KDF_VERSION}" ]]; then
+        KK_HEADER_REASON="asset header names an unsupported kdf: '${got}'"
+        return 1
+    fi
+}
+
+# the decryption wrapper: same check, but a bad header STOPS the run and says why
+asset_metadata_require_header() { # ${1} = decoded public header text
+    asset_metadata_validate_header "${1}" || aborting "${KK_HEADER_REASON}"
 }
 
 KK_ITER=""
@@ -1651,7 +1677,7 @@ asset_metadata_decrypt_into() { # ${1} = decoded public header text, ${2} = asse
     asset_get_metadata_ciphertext "${asset_file}" "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     asset_metadata_check_auth "${hdr}" "${KK_DIR_STAGE}/meta.enc"
     # the asset's own iteration count - see the note in asset_decrypt_payload
-    asset_metadata_validate_header "${hdr}"
+    asset_metadata_require_header "${hdr}"
     asset_metadata_get_iter "${hdr}"
     printf '%s\n' "${KK_PP}" | openssl enc -d -"${KK_CIPHER}" -"${KK_KDF_ALGO}" -md "${KK_KDF_DIGEST}" \
         -iter "${KK_ITER}" -pass stdin \
@@ -1712,7 +1738,7 @@ asset_payload_check_auth() { # ${1} = decoded public header text, ${2} = metadat
     auth_salt=$(asset_metadata_get "${hdr}" payload_auth_salt)
     expected=$(asset_metadata_get "${hdr}" payload_hmac)
     [[ -n "${auth_salt}" && -n "${expected}" ]] || aborting "asset payload authentication metadata incomplete - refusing to decrypt"
-    asset_metadata_validate_header "${hdr}"
+    asset_metadata_require_header "${hdr}"
     asset_metadata_get_iter "${hdr}"
     keyhex=$(asset_hmac_key_calc "${auth_salt}" "${KK_ITER}")
     auth_meta=$(assembly_metadata_build_public_canonical "${hdr}")
@@ -2104,7 +2130,7 @@ assets_inventory_search() { # ${1} = case-insensitive search pattern
         local i asset epath kind size created csha
         IFS=$'\t' read -r i asset epath kind size created csha <<< "${line}"
         printf "${KK_TABLE_FORMAT}" \
-            "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}" 
+            "${i}" "${asset}" "${kind}" "${size}" "$(print_timestamp_canonical "${created}")" "${epath}"
     done
 }
 
@@ -2847,9 +2873,15 @@ selftest() {
         cd "${tmp}" || exit 1
         local -a st=(bash "${BASH_SOURCE[0]}" --kk-dir "${selftest_vault}")
         local ppfile="${tmp}/pp"
-        ( umask 077; printf 'kk-selftest\n' > "${ppfile}" ) || exit 1
+        (
+            umask 077
+            printf 'kk-selftest\n' > "${ppfile}"
+        ) || exit 1
         local ppfile_bad="${tmp}/pp.bad"
-        ( umask 077; printf 'wrong-passphrase\n' > "${ppfile_bad}" ) || exit 1
+        (
+            umask 077
+            printf 'wrong-passphrase\n' > "${ppfile_bad}"
+        ) || exit 1
         unset KK_SESSION
         printf 'knock knock\n' > selftest.txt
         cp selftest.txt selftest.orig
